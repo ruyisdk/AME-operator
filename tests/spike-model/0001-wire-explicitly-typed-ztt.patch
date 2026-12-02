@@ -1,0 +1,338 @@
+diff --git a/disasm/disasm.cc b/disasm/disasm.cc
+index 4fccbea..864655c 100644
+--- a/disasm/disasm.cc
++++ b/disasm/disasm.cc
+@@ -182,6 +182,7 @@ struct : public arg_t {
+     {
+       #define DECLARE_CSR(name, num) case num: return #name;
+       #include "encoding.h"
++      #include "ztt_encoding.h"
+       #undef DECLARE_CSR
+       default:
+       {
+@@ -1143,6 +1144,12 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
+   #undef DECLARE_INSN
+ 
+   // explicit per-instruction disassembly
++  if (ext_enabled(EXT_ZTTE)) {
++    #define DECLARE_INSN(name, match, mask) add_unknown_insn(this, &(#name)[4], match, mask);
++    #include "ztt_encoding.h"
++    #undef DECLARE_INSN
++  }
++
+   #define DISASM_INSN(name, code, extra, ...) \
+     add_insn(new disasm_insn_t(name, match_##code, mask_##code | (extra), __VA_ARGS__));
+   #define DEFINE_NOARG(code) add_noarg_insn(this, #code, match_##code, mask_##code);
+diff --git a/disasm/isa_parser.cc b/disasm/isa_parser.cc
+index 7f64cfe..4b65128 100644
+--- a/disasm/isa_parser.cc
++++ b/disasm/isa_parser.cc
+@@ -254,6 +254,18 @@ static const extension_info_t extension_infos[] = {
+   {"zvzip", 32 | 64, {EXT_ZVZIP}},
+   {"zilx", 32 | 64, {EXT_ZILX}},
+   {"zl", 32 | 64, {EXT_ZL}},
++  {"ztte", 32 | 64, {EXT_ZTTE}, {"zl"}},
++  {"zttc", 32 | 64, {EXT_ZTTC}, {"ztte"}},
++  {"zttg", 32 | 64, {EXT_ZTTG}, {"zttc"}},
++  {"zttn", 32 | 64, {EXT_ZTTN}, {"zttc", "f"}},
++  {"ztt", 32 | 64, {}, {"zttg", "zttn"}},
++  {"zttfp64mm", 32 | 64, {EXT_ZTTFP64MM}, {"zttg", "d"}},
++  {"zttfp32fp64mm", 32 | 64, {EXT_ZTTFP32FP64MM}, {"zttg", "d"}},
++  {"ztti16i64mm", 32 | 64, {EXT_ZTTI16I64MM}, {"zttc"}},
++  {"zttxofp8fp32mm", 32 | 64, {EXT_ZTTXOFP8FP32MM}, {"zttc", "f"}},
++  {"zttxofp4fp32mm", 32 | 64, {EXT_ZTTXOFP4FP32MM}, {"zttc", "f"}},
++  {"zttxnofp8fp32mm", 32 | 64, {EXT_ZTTXNOFP8FP32MM}, {"zttxofp8fp32mm"}},
++  {"zttxnofp4fp32mm", 32 | 64, {EXT_ZTTXNOFP4FP32MM}, {"zttxofp4fp32mm"}},
+   {"sstc", 32 | 64, {EXT_SSTC, EXT_ZICNTR}, {"s"}},
+   {"smcsrind", 32 | 64, {EXT_SMCSRIND}},
+   {"sscsrind", 32 | 64, {EXT_SSCSRIND}, {"s"}},
+diff --git a/disasm/regnames.cc b/disasm/regnames.cc
+index 42b1328..5f633f2 100644
+--- a/disasm/regnames.cc
++++ b/disasm/regnames.cc
+@@ -27,6 +27,7 @@ const char* csr_name(int which) {
+   switch (which) {
+     #define DECLARE_CSR(name, number)  case number: return #name;
+     #include "encoding.h"
++    #include "ztt_encoding.h"
+     #undef DECLARE_CSR
+   }
+   return "unknown-csr";
+diff --git a/riscv/cfg.h b/riscv/cfg.h
+index 70d71ec..d8f0503 100644
+--- a/riscv/cfg.h
++++ b/riscv/cfg.h
+@@ -86,6 +86,8 @@ public:
+   endianness_t            endianness;
+   reg_t                   pmpregions;
+   reg_t                   pmpgranularity;
++  reg_t                   ztt_n = 16;
++  reg_t                   ztt_rlen = 0; // default: 16 * N bits
+   std::vector<mem_cfg_t>  mem_layout;
+   start_pc_t              start_pc;
+   std::vector<size_t>     hartids;
+diff --git a/riscv/check-opcode-overlap.t.cc b/riscv/check-opcode-overlap.t.cc
+index a02e879..916d46d 100644
+--- a/riscv/check-opcode-overlap.t.cc
++++ b/riscv/check-opcode-overlap.t.cc
+@@ -22,6 +22,7 @@ int main()
+     const insn_bits_t UNUSED name##_match = (match), name##_mask = (mask);
+     #include "encoding.h"
+     #include "zl_encoding.h"
++    #include "ztt_encoding.h"
+   #undef DECLARE_INSN
+ 
+   static const opcode static_list[] = {
+diff --git a/riscv/csr_init.cc b/riscv/csr_init.cc
+index a04f9f3..1f63ebc 100644
+--- a/riscv/csr_init.cc
++++ b/riscv/csr_init.cc
+@@ -1,5 +1,6 @@
+ #include "processor.h"
+ #include "debug_defines.h"
++#include "ztt_encoding.h"
+ 
+ void state_t::add_csr(reg_t addr, const csr_t_p& csr)
+ {
+@@ -353,6 +354,10 @@ void state_t::csr_init(processor_t* const proc, reg_t max_isa)
+   add_ext_csr(EXT_ZKR, CSR_SEED, std::make_shared<seed_csr_t>(proc, CSR_SEED));
+ 
+   add_csr(CSR_MARCHID, std::make_shared<const_csr_t>(proc, CSR_MARCHID, 5));
++  if (proc->extension_enabled_const(EXT_ZTTE)) {
++    add_csr(CSR_AMENLENB, std::make_shared<ztt_geometry_csr_t>(proc, CSR_AMENLENB, proc->ZTT.RLEN / 8));
++    add_csr(CSR_AMEROWS, std::make_shared<ztt_geometry_csr_t>(proc, CSR_AMEROWS, proc->ZTT.N));
++  }
+   add_csr(CSR_MIMPID, std::make_shared<const_csr_t>(proc, CSR_MIMPID, 0));
+   add_csr(CSR_MVENDORID, std::make_shared<const_csr_t>(proc, CSR_MVENDORID, 0));
+   add_csr(CSR_MHARTID, std::make_shared<const_csr_t>(proc, CSR_MHARTID, proc->get_id()));
+diff --git a/riscv/csrs.cc b/riscv/csrs.cc
+index 255954e..cd114e3 100644
+--- a/riscv/csrs.cc
++++ b/riscv/csrs.cc
+@@ -600,6 +600,7 @@ reg_t base_status_csr_t::compute_sstatus_write_mask() const noexcept {
+     | (proc->any_custom_extensions() ? SSTATUS_XS : 0)
+     | (has_vs ? SSTATUS_VS : 0)
+     | (proc->extension_enabled(EXT_ZVTBASE) ? SSTATUS_MS : 0)
++    | (proc->extension_enabled(EXT_ZTTE) ? SSTATUS_TS : 0)
+     | (proc->extension_enabled('S') && proc->extension_enabled(EXT_ZICFILP) ? SSTATUS_SPELP : 0)
+     | (proc->extension_enabled(EXT_SSDBLTRP) ? SSTATUS_SDT : 0)
+     ;
+@@ -614,6 +615,7 @@ reg_t base_status_csr_t::adjust_sd(const reg_t val) const noexcept {
+   if (((val & SSTATUS_FS) == SSTATUS_FS) ||
+       ((val & SSTATUS_VS) == SSTATUS_VS) ||
+       ((val & SSTATUS_MS) == SSTATUS_MS) ||
++      ((val & SSTATUS_TS) == SSTATUS_TS) ||
+       ((val & SSTATUS_XS) == SSTATUS_XS)) {
+     return val | sd_bit;
+   }
+@@ -1446,6 +1448,11 @@ bool const_csr_t::unlogged_write(const reg_t UNUSED val) noexcept {
+   return false;
+ }
+ 
++void ztt_geometry_csr_t::verify_permissions(insn_t insn, bool write) const {
++  require(STATE.sstatus->enabled(SSTATUS_TS));
++  const_csr_t::verify_permissions(insn, write);
++}
++
+ counter_proxy_csr_t::counter_proxy_csr_t(processor_t* const proc, const reg_t addr, csr_t_p delegate):
+   proxy_csr_t(proc, addr, delegate) {
+ }
+diff --git a/riscv/csrs.h b/riscv/csrs.h
+index 039d46b..37bd32d 100644
+--- a/riscv/csrs.h
++++ b/riscv/csrs.h
+@@ -642,6 +642,12 @@ class const_csr_t: public csr_t {
+   const reg_t val;
+ };
+ 
++class ztt_geometry_csr_t: public const_csr_t {
++ public:
++  using const_csr_t::const_csr_t;
++  void verify_permissions(insn_t insn, bool write) const override;
++};
++
+ // For a CSR that is an unprivileged accessor of a privileged counter
+ class counter_proxy_csr_t: public proxy_csr_t {
+  public:
+diff --git a/riscv/decode_macros.h b/riscv/decode_macros.h
+index 8cae53a..8e2f8b8 100644
+--- a/riscv/decode_macros.h
++++ b/riscv/decode_macros.h
+@@ -7,6 +7,7 @@
+ #include "decode.h"
+ #include "encoding.h"
+ #include "zl_encoding.h"
++#include "ztt_encoding.h"
+ #include "common.h"
+ #include "softfloat_types.h"
+ #include "specialize.h"
+diff --git a/riscv/isa_parser.h b/riscv/isa_parser.h
+index e973019..df81a8e 100644
+--- a/riscv/isa_parser.h
++++ b/riscv/isa_parser.h
+@@ -144,6 +144,17 @@ typedef enum {
+   EXT_ZA512RS,
+   EXT_ZILX,
+   EXT_ZL,
++  EXT_ZTTE,
++  EXT_ZTTC,
++  EXT_ZTTG,
++  EXT_ZTTN,
++  EXT_ZTTFP64MM,
++  EXT_ZTTFP32FP64MM,
++  EXT_ZTTI16I64MM,
++  EXT_ZTTXOFP8FP32MM,
++  EXT_ZTTXOFP4FP32MM,
++  EXT_ZTTXNOFP8FP32MM,
++  EXT_ZTTXNOFP4FP32MM,
+   NUM_ISA_EXTENSIONS
+ } isa_extension_t;
+ 
+diff --git a/riscv/processor.cc b/riscv/processor.cc
+index 8401b06..eb8267d 100644
+--- a/riscv/processor.cc
++++ b/riscv/processor.cc
+@@ -63,6 +63,22 @@ processor_t::processor_t(const char* isa_str, const char* priv_str,
+   VU.vlenb = isa.get_vlen() / 8;
+   VU.vstart_alu = 0;
+ 
++  if (isa.extension_enabled(EXT_ZTTE)) {
++    const reg_t n = cfg->ztt_n;
++    if (n == 0 || n > 1024 || n % 4 != 0) {
++      fprintf(stderr, "Ztt N must be a positive multiple of 4 at most 1024\n");
++      exit(EXIT_FAILURE);
++    }
++    const reg_t rlen = cfg->ztt_rlen ? cfg->ztt_rlen : 16 * n;
++    const bool compact = isa.extension_enabled(EXT_ZTTC);
++    if (rlen % 64 != 0 || (rlen != 16 * n &&
++        (compact || (rlen != 8 * n && rlen != 4 * n && rlen != 2 * n)))) {
++      fprintf(stderr, "invalid Ztt RLEN for this N and ISA profile\n");
++      exit(EXIT_FAILURE);
++    }
++    ZTT.configure(this, n, rlen, compact);
++  }
++
+   mmu = new mmu_t(sim, cfg->endianness, this, cfg->cache_blocksz);
+ 
+   set_pmp_granularity(cfg->pmpgranularity);
+@@ -159,6 +175,8 @@ void processor_t::reset()
+   mmu->flush_tlb();
+   if (any_vector_extensions())
+     VU.reset();
++  if (isa.extension_enabled(EXT_ZTTE))
++    ZTT.reset();
+ 
+   if (n_pmp > 0) {
+     // For backwards compatibility with software that is unaware of PMP,
+@@ -769,6 +787,11 @@ void processor_t::register_base_instructions()
+ 
+   #include "encoding.h"
+   #include "zl_encoding.h"
++  #include "ztt_encoding.h"
++  #undef DECLARE_INSN
++
++  #define DECLARE_INSN(name, match, mask) name##_ext = EXT_ZTTE;
++  #include "ztt_encoding.h"
+   #undef DECLARE_INSN
+ 
+   #define DEFINE_INSN(name) \
+@@ -816,7 +839,7 @@ void processor_t::register_base_instructions()
+   // does not affect correctness, but more frequent instructions should
+   // appear earlier to improve search time on opcode_cache misses.
+   #define DEFINE_INSN(name) \
+-    if (!name##_overlapping) \
++    if (!name##_overlapping && (name##_ext == NUM_ISA_EXTENSIONS || isa.extension_enabled(name##_ext))) \
+       DEFINE_INSN_UNCOND(name);
+   #include "insn_list.h"
+   #undef DEFINE_INSN
+diff --git a/riscv/processor.h b/riscv/processor.h
+index e64cd57..34ee2c1 100644
+--- a/riscv/processor.h
++++ b/riscv/processor.h
+@@ -17,6 +17,7 @@
+ #include "triggers.h"
+ #include "../fesvr/memif.h"
+ #include "vector_unit.h"
++#include "ztt_unit.h"
+ #include "imsic.h"
+ 
+ #define FIRST_HPMCOUNTER 3
+@@ -434,6 +435,7 @@ public:
+   reg_t pmp_tor_mask() { return -(reg_t(1) << (lg_pmp_granularity - PMP_SHIFT)); }
+ 
+   vectorUnit_t VU;
++  ztt_unit_t ZTT;
+   triggers::module_t TM;
+ 
+   unsigned geilen;
+diff --git a/riscv/riscv.mk.in b/riscv/riscv.mk.in
+index a92ebe2..25f8b12 100644
+--- a/riscv/riscv.mk.in
++++ b/riscv/riscv.mk.in
+@@ -50,6 +50,9 @@ riscv_install_hdrs = \
+ 	triggers.h \
+ 	vector_unit.h \
+ 	zl_encoding.h \
++	ztt_encoding.h \
++	ztt_types.h \
++	ztt_unit.h \
+ 
+ riscv_precompiled_hdrs = \
+ 	insn_template.h \
+@@ -79,6 +82,9 @@ riscv_srcs = \
+ 	csr_init.cc \
+ 	triggers.cc \
+ 	vector_unit.cc \
++	ztt_unit.cc \
++	ztt_types.cc \
++	ztt_fp.cc \
+ 	socketif.cc \
+ 	cfg.cc \
+ 	aplic.cc \
+@@ -1945,6 +1951,7 @@ riscv_insn_list = \
+ 	$(riscv_insn_ext_zvzip) \
+ 	$(riscv_insn_ext_zilx) \
+ 	$(riscv_insn_ext_zl) \
++	$(call get_insn_list,$(src_dir)/riscv/ztt_encoding.h) \
+ 	$(riscv_insn_priv) \
+ 	$(riscv_insn_smrnmi) \
+ 	$(riscv_insn_svinval) \
+@@ -1956,14 +1963,14 @@ riscv_insn_list = \
+ 
+ riscv_gen_srcs = $(addsuffix .cc,$(riscv_insn_list))
+ 
+-insn_list.h: $(src_dir)/riscv/riscv.mk.in
++insn_list.h: $(src_dir)/riscv/riscv.mk.in $(src_dir)/riscv/ztt_encoding.h
+ 	for insn in $(foreach insn,$(riscv_insn_list),$(subst .,_,$(insn))) ; do \
+ 		printf 'DEFINE_INSN(%s)\n' "$${insn}" ; \
+ 	done > $@.tmp
+ 	mv $@.tmp $@
+ 
+ $(riscv_gen_srcs): %.cc: insns/%.h insn_template.cc
+-	sed 's/NAME/$(subst .cc,,$@)/' $(src_dir)/riscv/insn_template.cc | sed 's/OPCODE/$(call get_opcode,$(src_dir)/riscv/encoding.h $(src_dir)/riscv/zl_encoding.h,$(subst .cc,,$@))/' > $@
++	sed 's/NAME/$(subst .cc,,$@)/' $(src_dir)/riscv/insn_template.cc | sed 's/OPCODE/$(call get_opcode,$(src_dir)/riscv/encoding.h $(src_dir)/riscv/zl_encoding.h $(src_dir)/riscv/ztt_encoding.h,$(subst .cc,,$@))/' > $@
+ 
+ riscv_junk = \
+ 	$(riscv_gen_srcs) \
+diff --git a/spike_main/spike.cc b/spike_main/spike.cc
+index 1e0c45d..2af8fec 100644
+--- a/spike_main/spike.cc
++++ b/spike_main/spike.cc
+@@ -46,6 +46,8 @@ static void help(int exit_code = 1)
+   fprintf(stderr, "  --isa=<name>          RISC-V ISA string [default %s]\n", DEFAULT_ISA);
+   fprintf(stderr, "  --pmpregions=<n>      Number of PMP regions [default 16]\n");
+   fprintf(stderr, "  --pmpgranularity=<n>  PMP Granularity in bytes [default 4]\n");
++  fprintf(stderr, "  --ztt-n=<n>           Ztt matrix register rows [default 16]\n");
++  fprintf(stderr, "  --ztt-rlen=<bits>     Ztt matrix register row width [default 16*N]\n");
+   fprintf(stderr, "  --priv=<m|mu|msu>     RISC-V privilege modes supported [default %s]\n", DEFAULT_PRIV);
+   fprintf(stderr, "  --pc=<address>        Override ELF entry point\n");
+   fprintf(stderr, "  --pcs=<H:A,...>       Override start PC for specific hart\n"); //This will bypass the built-in boot ROM
+@@ -421,6 +423,8 @@ int main(int argc, char** argv)
+   parser.option(0, "isa", 1, [&](const char* s){cfg.isa = s;});
+   parser.option(0, "pmpregions", 1, [&](const char* s){cfg.pmpregions = atoul_safe(s);});
+   parser.option(0, "pmpgranularity", 1, [&](const char* s){cfg.pmpgranularity = atoul_safe(s);});
++  parser.option(0, "ztt-n", 1, [&](const char* s){cfg.ztt_n = atoul_nonzero_safe(s);});
++  parser.option(0, "ztt-rlen", 1, [&](const char* s){cfg.ztt_rlen = atoul_nonzero_safe(s);});
+   parser.option(0, "priv", 1, [&](const char* s){cfg.priv = s;});
+   parser.option(0, "device", 1, device_parser);
+   parser.option(0, "dtb-discovery", 0, [&](const char UNUSED *s){ dtb_discovery = true;} );

@@ -1,84 +1,24 @@
-# AME Operator
+# GEMM and GEMV for explicitly typed RISC-V AME
 
-RISC-V AME/Ztt GEMM and GEMV kernels, independent numerical references, and
-DejaGNU/Spike validation scripts.
+`ame-pt-dev` implements operators for the [explicitly typed AME draft at a993880](https://github.com/ptomsich/riscv-isa-manual/commit/a993880f02e0b642664c523266d3a3eddc8719ca). For the Ztt v0.6 kernels and their test suite, use [main](https://github.com/ruyisdk/AME-operator/tree/main). The two branches use different instruction encodings and intrinsic headers; rebuild objects and LTO inputs when switching.
 
-## Supported Operators
+| Source | GEMM and GEMV entry points |
+| --- | --- |
+| [Full-tile INT8](examples/integer/typed-operators.c) | Signed INT8 inputs, 32-bit results. Full-tile GEMV takes a caller-provided scratch tile. |
+| [Integer edges](examples/integer/tail-operators.h) | Signed INT8 products, including partial tiles. Write a new result or update an existing accumulator. Signed INT8 by unsigned INT8 has update entry points. |
+| [BF16 edges](examples/floating/bf16-tail.h) | BF16 bit patterns in 16-bit storage, accumulated in FP32. Both new-result and update entry points support partial tiles. |
 
-| Operator | Input | Accumulator / output | Layout |
-| --- | --- | --- | --- |
-| GEMM, GEMV | INT32 | INT32 | Row-major NN |
-| GEMM, GEMV | INT8 | INT32 | Row-major NN |
-| GEMM, GEMV | UINT8 | INT32 | Row-major NN |
-| GEMM, GEMV | FP32 | FP32 | Row-major NN, RNE |
-| GEMM, GEMV | BF16 | FP32 | Row-major NN, RNE |
+The interfaces take ordinary scalar dimensions and pointers; tile values stay inside the kernels. The kernels compile as C or C++ and export C-linkage functions. They obtain the row count and row byte width from the target.
 
-GEMM computes `C = A * B` or `C += A * B`. GEMV computes `y = A * x` or
-`y += A * x`, using unit vector stride. Both use alpha=1 and beta=0/1.
-The compiled resource profile is UDS32/M16/Acc4; the tile side `T` is queried
-at runtime and supports 4, 8, 16, 32, 64 and 128. GEMV shares the single-column
-GEMM kernel. Interfaces use ordinary pointers and scalars in C and C++.
-
-## Quick Start
-
-Requirements: Linux, Python 3.11+, host C/C++ compilers, DejaGNU/Expect,
-AME-enabled GCC and Binutils build trees, and an AME-enabled Spike.
-See [platform requirements](docs/PLATFORM.md) for the ISA, CSR and model contract.
-
-Run from the repository root. Replace the four toolchain paths with your build
-locations; `--gcc-build` points to the directory containing `xgcc` and `xg++`.
+**Run one operator.** Use the matching [GCC](https://github.com/ruyisdk/riscv-gcc/commit/049d02aadf9374c9bf12c651f8a3fb1191bf6ab0), [Binutils](https://github.com/ruyisdk/riscv-binutils/commit/a691f5baea7a56a54998789033833508837f3802) and [Spike build instructions](docs/BUILD.md). Put the installed `riscv64-amept-elf-*` tools on `PATH`, install Python 3 and `pyelftools`, and set `SPIKE` to the executable built with the matching allocations. From this checkout:
 
 ```sh
-python3 scripts/configure.py \
-  --gcc-build /path/to/gcc-build/gcc \
-  --binutils-build /path/to/binutils-build \
-  --gcc-include /path/to/gcc/gcc/config/riscv \
-  --runtest /path/to/dejagnu/runtest
-
-python3 -m unittest discover -s operators/tests -p 'test_*.py'
-
-python3 scripts/prepare_spike.py \
-  --source /path/to/spike-source --spike /path/to/spike-build/spike \
-  --config build/config/state-edges-r1.json --out build/model
-
-python3 scripts/run_suite.py \
-  --config build/config/state-edges-r1.json \
-  --model build/model/model.json --mode smoke --out results/state-smoke
+python3 tests/spike-interop/run.py --spike "$SPIKE" --out out/quick \
+  --xlen 64 --tile 4 --ratio 16 --case mixed-gemm-update
 ```
 
-The smoke command builds 16 ELFs and executes 32 runs: two operators, RV32/RV64,
-C/C++, O0/O2, at T=4/8. This suite calls all five data paths. Successful output
-ends with `SMOKE_PASS 16 ELFs 32 executions`.
+Expected: `{"native:PASS": 1}`. The test compiles and links a bare-metal ELF, executes that ELF unchanged, and compares its entire output with a scalar reference. The disassembly, Spike trace, signature and `RESULT.json` are under `out/quick`. Use a new output directory for each run. See [validation results and commands](docs/VALIDATION.md) for GEMV, C++ and both XLENs.
 
-Use `--mode full` for six tile sizes plus T4/T128 probes, or `--mode build`
-without `--model` for compile/link and frame checks. Each output directory must
-be new. Logs and generated artifacts stay under ignored `build/` and `results/`.
+The compiler header is `<riscv_ame_pt.h>`. These examples target `xamepte0p4`; the GNU experimental encodings are revision 8 (long `zlmaj=5`, `amenlenb=0xcc1`, `amerows=0xcc2`). The matching model uses `--isa=rv32gc_ztte` or `--isa=rv64gc_ztte`. The name in the simulator and the name in GCC are deliberately different.
 
-## Documentation
-
-- [Build and run](docs/BUILD_AND_RUN.md): numerical suites, negative controls,
-  unsupported-platform tests and troubleshooting.
-- [Validation](docs/VALIDATION.md): GOLDEN construction, coverage axes and result formats.
-- [API](docs/API.md): ownership, workspace, argument handling and numerical contracts.
-- [Platform](docs/PLATFORM.md): toolchain/model requirements and execution adapter.
-- [Release validation](docs/RELEASE_VALIDATION.md): validation performed for this export.
-- [Adding an operator](docs/ADDING_OPERATOR.md): kernel, reference and registry integration.
-
-## Layout
-
-```text
-operators/include/     Public C/C++ interfaces
-operators/common/      Argument, workspace and platform checks
-operators/kernels/     AME kernels and packing
-operators/reference/   Independent logical GOLDEN generators
-operators/cases/       Versioned input catalogs
-operators/tests/       Target drivers and host unit tests
-operators/docs/        Numerical and state contracts
-configs/operators/     Portable suite and platform templates
-runtime/               Bare-metal startup, linker script and mailbox
-reference/             Integer-based floating reference helpers
-scripts/               Configuration, build, execution and verification
-testsuite/             DejaGNU drivers
-```
-
-MIT license. See [LICENSE](LICENSE).
+The operator sources and harness use the [repository license](LICENSE). The test-model patches include code from Spike; its [license](tests/spike-model/LICENSE.spike) is retained separately.

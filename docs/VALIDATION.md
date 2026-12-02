@@ -1,62 +1,33 @@
-# Validation
+# Native Spike validation
 
-## GOLDEN
+On 2026-12-03, the exported kernels were recompiled for RV32 and RV64 with the [pinned tools](BUILD.md) and run as native bare-metal ELFs, without changing opcode or CSR fields. The C++ rows compile the kernel as C++ and use C and assembly for the guest driver and startup. All runs used `-O2` and 64-bit RLEN; the row count N and the RLEN/N ratio varied.
 
-Expected results are generated from logical matrix coordinates, independently
-of AME packing and Spike output.
+| Kernel language | N | RLEN/N | Selection (both XLENs) | GEMM | GEMV | Output elements |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| C | 4 | 16 | All six operator paths | 12 | 12 | 430 |
+| C++ | 8 | 8 | All six operator paths | 12 | 12 | 1,278 |
+| C | 16 | 4 | Mixed INT8 GEMM update; BF16 GEMV update | 2 | 2 | 646 |
+| C | 32 | 2 | Mixed INT8 GEMM update; BF16 GEMV update | 2 | 2 | 2,310 |
+| **Total** | | | | **28** | **28** | **4,664** |
 
-| Domain | Reference | Comparison |
-| --- | --- | --- |
-| INT32 / INT8 / UINT8 | Python unbounded integer dot products, checked INT32 bounds | Exact words |
-| Exact FP32 / BF16 | Scaled integer arithmetic in 1/8 and 1/64 units | Exact bits and flags |
-| FP32 RNE | Rational FP32 FMA fold in increasing K order | Exact bits and flags |
-| BF16 to FP32 RNE | BF16 bit decoding, FP32 FMA fold, signaling-NaN conversion flags | Exact bits and flags |
+The six paths are full-tile signed INT8; signed INT8 tails with new or existing output; mixed signed/unsigned INT8 with existing output; and BF16-to-FP32 tails with new or existing output. These are 56 operator executions, not 56 distinct kernels. Scalar and instruction probes are counted separately.
 
-The floating references are cross-checked with independent C integer-limb
-implementations under UBSan. Hand-computed witnesses cover cancellation,
-rounding ties, subnormals, NaNs, infinity, signed zero and sticky exceptions.
-The exact-domain tier is order independent under its magnitude bound.
-The RNE tier selects increasing-K fused FP32 accumulation; the execution
-platform must use that order and intermediate format.
+Each operator must complete the guest, execute a traced `mmacc`, match every output word and leave both four-word guard bands intact. As a control, the checker must reject a one-bit change to its reference. The results include negative integer inputs, high-bit unsigned inputs, nonzero old accumulators and partial tiles. The BF16 data are exactly representable finite values; the results do not cover every rounding mode or exceptional value. This is functional simulation, not a hardware timing measurement.
 
-## Coverage Axes
+Including scalar and instruction probes, all 80 case ELFs had the same SHA-256 and the same byte-for-byte guest signature as the corresponding frozen validation cases. A separate RV64 mixed GEMM control on a model with the other allocations trapped on the same ELF (`mcause=2`); the runner returned failure.
 
-Each normal suite combines GEMM/GEMV, RV32/RV64, C/C++ and O0/O2 into 16 ELFs.
-The same ELF executes with T=4,8,16,32,64,128. A full run has 32 T4/T128 probe
-executions and 96 main executions. A smoke run has 32 T4/T8 executions.
+## Reproduce the four profiles
 
-Case catalogs include rectangular dimensions, tile boundaries, cross tails,
-long K, set/add, padded leading dimensions, zero dimensions, invalid inputs,
-workspace bounds, input/output guards and ownership transitions. Dedicated
-state tests check UN, AME flags, saturation state and standard FCSR. The
-platform guard suite checks actual mismatched UDS/T separately.
+With the tools from [BUILD.md](BUILD.md), run from the repository root:
 
-## PASS Conditions
+```sh
+RUN=tests/spike-interop/run.py
+python3 "$RUN" --spike "$SPIKE" --out out/n4 --tile 4 --ratio 16
+python3 "$RUN" --spike "$SPIKE" --out out/n8 --tile 8 --ratio 8 --language c++
+python3 "$RUN" --spike "$SPIKE" --out out/n16 --tile 16 --ratio 4 \
+  --case geometry --case mixed-gemm-update --case bf16-gemv-update
+python3 "$RUN" --spike "$SPIKE" --out out/n32 --tile 32 --ratio 2 \
+  --case geometry --case mixed-gemm-update --case bf16-gemv-update
+```
 
-1. Compiler and linker succeed; Ztt attributes and expected instructions appear.
-2. Frame analysis validates runtime sizes and stack/data/bootstrap boundaries.
-3. The model reports the requested XLEN, tile size, resource profile and CSR map.
-4. The executable reaches the completion marker with a valid mailbox identity,
-   fresh nonce, expected ELF hash and exact assertion count.
-5. Numerical outputs, protected memory and required state match their references.
-6. DejaGNU contains exactly the expected labels with no missing/duplicate results.
-7. Full-run verification checks all six T values and cross-language/optimization/
-   XLEN agreement for each operator.
-
-`BUILD_PASS` reports build/frame checks; `SMOKE_PASS` reports T4/T8 execution;
-`FULL_PASS` reports the selected full suite. Missing execution environments
-remain build-only results. Deliberate fault results are counted separately
-from normal passing executions.
-
-## Artifacts
-
-The runner preserves configs, compiler/tool hashes, copied test sources,
-generated fixtures, GOLDEN, ELF/disassembly, model identity, raw debug output,
-mailbox responses, DejaGNU summaries and a final `CHECKPOINT.json` digest list.
-Keep the output directory when reporting a mismatch. Large build/model/log
-artifacts are excluded from the source repository.
-
-Validation is functional. Static instruction counts are available through
-`scripts/operator_static_cost.py`; cycle and throughput measurements require
-a platform-specific benchmark setup. SAIL integration uses the request/response
-contract described in [PLATFORM.md](PLATFORM.md).
+The first two commands each report 30 native and 4 scalar passes. The last two each report 6 native passes. To inspect a case, compare its `expected.json`, `native.signature`, `native.dis` and `native.trace`; `RESULT.json` records the ELF hash, observed instructions and comparison status. An incompatible Spike build, a trap, a wrong output, or a missing completion marker does not count as a pass.

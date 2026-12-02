@@ -1,6 +1,4 @@
 /build/
-/results/
-/external/
-*.local.json
+/out/
+/.venv/
 __pycache__/
-*.py[cod]
